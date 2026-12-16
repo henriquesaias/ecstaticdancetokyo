@@ -36,6 +36,17 @@ const postJson = async (path, body) => {
   return res.json();
 };
 
+const getJson = async (path, params) => {
+  const search = new URLSearchParams(params);
+  const res = await fetch(`${API_BASE_URL}${path}?${search.toString()}`);
+
+  if (!res.ok) {
+    return normalizeError(res);
+  }
+
+  return res.json();
+};
+
 const verifyEmailToken = async ({ token, video }) => {
   return postJson('/v1/access/verify-email', { token, video });
 };
@@ -53,8 +64,16 @@ const buildStreamUrl = ({ sessionToken, video }) => {
   return `${API_BASE_URL}/v1/access/stream?${params.toString()}`;
 };
 
+const fetchPlaylist = async ({ sessionToken, video }) => {
+  return getJson('/v1/access/playlist', {
+    session: sessionToken,
+    video,
+  });
+};
+
 export {
   requestEmailVerification,
   verifyEmailToken,
   buildStreamUrl,
+  fetchPlaylist,
 };

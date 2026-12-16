@@ -34,8 +34,11 @@ const parseJson = async (request) => {
 
 const EMAIL_REGEX = /^\S+@\S+\.\S+$/;
 const VIDEO_REGEX = /^[A-Za-z0-9._\-/ %()+]+$/;
+const PREFIX_SCOPE_MARKER = 'prefix:';
 
 const isValidEmail = (email) => EMAIL_REGEX.test(email || '');
+
+const normalizeComparableEmail = (value) => String(value || '').trim().toLowerCase();
 
 const normalizeVideoSlug = (video) => {
   const value = (video || '').trim();
@@ -68,6 +71,148 @@ const normalizeVideoKey = (video, prefix) => {
   }
 
   return `${cleanPrefix}/${sanitized}`;
+};
+
+const parseVideoAliasMap = (raw) => {
+  const value = String(raw || '').trim();
+  const aliasMap = new Map();
+
+  if (!value) {
+    return aliasMap;
+  }
+
+  const registerAlias = (from, to) => {
+    const fromSlug = normalizeVideoSlug(from);
+    const toSlug = normalizeVideoSlug(to);
+
+    if (!fromSlug || !toSlug) {
+      return;
+    }
+
+    aliasMap.set(fromSlug, toSlug);
+
+    const lowerFrom = fromSlug.toLowerCase();
+    if (!aliasMap.has(lowerFrom)) {
+      aliasMap.set(lowerFrom, toSlug);
+    }
+  };
+
+  try {
+    const parsed = JSON.parse(value);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      Object.entries(parsed).forEach(([from, to]) => {
+        registerAlias(from, to);
+      });
+
+      return aliasMap;
+    }
+  } catch (_) {
+    // Ignore JSON parsing errors and fall back to CSV format.
+  }
+
+  splitCsv(value).forEach((entry) => {
+    const [from, to] = entry.split('=', 2).map((part) => part.trim());
+    registerAlias(from, to);
+  });
+
+  return aliasMap;
+};
+
+const buildVideoCandidates = (video, env) => {
+  const requestedVideo = normalizeVideoSlug(video);
+
+  if (!requestedVideo) {
+    return [];
+  }
+
+  const candidates = [];
+  const seen = new Set();
+
+  const addCandidate = (value) => {
+    const normalized = normalizeVideoSlug(value);
+
+    if (!normalized || seen.has(normalized)) {
+      return;
+    }
+
+    seen.add(normalized);
+    candidates.push(normalized);
+  };
+
+  addCandidate(requestedVideo);
+
+  const aliasMap = parseVideoAliasMap(env.VIDEO_SLUG_ALIASES);
+  const aliasMatch = aliasMap.get(requestedVideo) || aliasMap.get(requestedVideo.toLowerCase());
+  addCandidate(aliasMatch);
+
+  const lowerCaseCandidate = requestedVideo.toLowerCase();
+  if (lowerCaseCandidate !== requestedVideo) {
+    addCandidate(lowerCaseCandidate);
+  }
+
+  return candidates;
+};
+
+const encodeSessionVideoScope = ({ kind, slug }) => {
+  const normalizedSlug = normalizeVideoSlug(slug);
+
+  if (!normalizedSlug) {
+    return '';
+  }
+
+  if (kind === 'prefix') {
+    return `${PREFIX_SCOPE_MARKER}${normalizedSlug}`;
+  }
+
+  return normalizedSlug;
+};
+
+const parseSessionVideoScope = (raw) => {
+  const value = String(raw || '').trim();
+
+  if (value.startsWith(PREFIX_SCOPE_MARKER)) {
+    const slug = normalizeVideoSlug(value.slice(PREFIX_SCOPE_MARKER.length));
+
+    if (!slug) {
+      return null;
+    }
+
+    return {
+      kind: 'prefix',
+      slug,
+      encoded: `${PREFIX_SCOPE_MARKER}${slug}`,
+    };
+  }
+
+  const slug = normalizeVideoSlug(value);
+
+  if (!slug) {
+    return null;
+  }
+
+  return {
+    kind: 'video',
+    slug,
+    encoded: slug,
+  };
+};
+
+const canScopeAccessVideo = (scope, video) => {
+  if (!scope) {
+    return false;
+  }
+
+  const normalizedVideo = normalizeVideoSlug(video);
+
+  if (!normalizedVideo) {
+    return false;
+  }
+
+  if (scope.kind === 'prefix') {
+    return normalizedVideo === scope.slug || normalizedVideo.startsWith(`${scope.slug}/`);
+  }
+
+  return normalizedVideo === scope.slug;
 };
 
 const encodeRfc3986 = (value) => {
@@ -311,6 +456,86 @@ const stripeRequest = async (env, path, searchParams = {}) => {
   return res.json();
 };
 
+const resolveSessionEmail = async (env, session, caches = {}) => {
+  const directEmail = normalizeComparableEmail(
+    session?.customer_details?.email || session?.customer_email
+  );
+
+  if (directEmail) {
+    return directEmail;
+  }
+
+  const customerCache = caches.customerCache || new Map();
+  const paymentIntentCache = caches.paymentIntentCache || new Map();
+  const chargeCache = caches.chargeCache || new Map();
+
+  const customerRef = session?.customer;
+  const customerId = typeof customerRef === 'string' ? customerRef.trim() : '';
+
+  if (customerId) {
+    let customer = customerCache.get(customerId);
+
+    if (!customer) {
+      customer = await stripeRequest(env, `/v1/customers/${encodeURIComponent(customerId)}`);
+      customerCache.set(customerId, customer);
+    }
+
+    const customerEmail = normalizeComparableEmail(customer?.email);
+    if (customerEmail) {
+      return customerEmail;
+    }
+  }
+
+  const paymentIntentRef = session?.payment_intent;
+  const paymentIntentId =
+    typeof paymentIntentRef === 'string'
+      ? paymentIntentRef.trim()
+      : String(paymentIntentRef?.id || '').trim();
+
+  if (!paymentIntentId) {
+    return '';
+  }
+
+  let paymentIntent = paymentIntentCache.get(paymentIntentId);
+
+  if (!paymentIntent) {
+    paymentIntent = await stripeRequest(env, `/v1/payment_intents/${encodeURIComponent(paymentIntentId)}`);
+    paymentIntentCache.set(paymentIntentId, paymentIntent);
+  }
+
+  const receiptEmail = normalizeComparableEmail(paymentIntent?.receipt_email);
+  if (receiptEmail) {
+    return receiptEmail;
+  }
+
+  const chargeFromList = paymentIntent?.charges?.data?.[0] || null;
+
+  const latestChargeRef = paymentIntent?.latest_charge;
+  const latestChargeId =
+    typeof latestChargeRef === 'string'
+      ? latestChargeRef.trim()
+      : String(latestChargeRef?.id || '').trim();
+
+  const chargeId = latestChargeId || String(chargeFromList?.id || '').trim();
+
+  if (!chargeId) {
+    return '';
+  }
+
+  let charge = chargeCache.get(chargeId);
+
+  if (!charge) {
+    charge =
+      chargeFromList && chargeFromList.id === chargeId
+        ? chargeFromList
+        : await stripeRequest(env, `/v1/charges/${encodeURIComponent(chargeId)}`);
+
+    chargeCache.set(chargeId, charge);
+  }
+
+  return normalizeComparableEmail(charge?.billing_details?.email || charge?.receipt_email);
+};
+
 const verifyStripeWebhookSignature = async (payload, signatureHeader, secret) => {
   if (!payload || !signatureHeader || !secret) {
     return false;
@@ -462,6 +687,9 @@ const hasStripeAccess = async (env, email, video, videoKey) => {
 
   const productCache = new Map();
   const priceCache = new Map();
+  const customerCache = new Map();
+  const paymentIntentCache = new Map();
+  const chargeCache = new Map();
 
   const getProduct = async (productRef) => {
     if (!productRef) {
@@ -517,8 +745,6 @@ const hasStripeAccess = async (env, email, video, videoKey) => {
     const price = await getPrice(priceRef);
     return getProduct(price?.product);
   };
-
-  const normalizeComparableEmail = (value) => String(value || '').trim().toLowerCase();
 
   const listCheckoutSessions = async ({ customerId } = {}) => {
     const pageLimit = Number(env.CHECKOUT_SESSION_SCAN_PAGES || 20);
@@ -632,12 +858,20 @@ const hasStripeAccess = async (env, email, video, videoKey) => {
 
     const allRecentSessions = await listCheckoutSessions();
 
-    const filteredByEmail = allRecentSessions.filter((session) => {
-      const sessionEmail = normalizeComparableEmail(
-        session.customer_details?.email || session.customer_email
-      );
-      return sessionEmail && sessionEmail === normalizeComparableEmail(email);
-    });
+    const targetEmail = normalizeComparableEmail(email);
+    const filteredByEmail = [];
+
+    for (const session of allRecentSessions) {
+      const sessionEmail = await resolveSessionEmail(env, session, {
+        customerCache,
+        paymentIntentCache,
+        chargeCache,
+      });
+
+      if (sessionEmail && sessionEmail === targetEmail) {
+        filteredByEmail.push(session);
+      }
+    }
 
     const fallbackMatch = await findLatestMatchingOneOffPurchase(filteredByEmail);
     let latestMatchingPurchaseCreated = fallbackMatch.latestMatchingPurchaseCreated;
@@ -737,7 +971,7 @@ const hasStripeAccess = async (env, email, video, videoKey) => {
 };
 
 const persistOneOffEntitlementsFromSession = async (env, session) => {
-  const email = (session.customer_details?.email || session.customer_email || '').trim().toLowerCase();
+  const email = await resolveSessionEmail(env, session);
 
   if (!isValidEmail(email)) {
     return { inserted: 0, reason: 'invalid_email' };
@@ -1026,6 +1260,94 @@ const fetchFromSpacesCdn = async ({ env, objectKey, method = 'GET', range }) => 
   });
 };
 
+const decodeXmlEntities = (value) => {
+  return String(value || '')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'");
+};
+
+const listMp4SlugsUnderPrefix = async (env, videoPrefixSlug) => {
+  const normalizedPrefixSlug = normalizeVideoSlug(videoPrefixSlug);
+
+  if (!normalizedPrefixSlug) {
+    return [];
+  }
+
+  const endpoint = new URL(env.DO_SPACES_ENDPOINT);
+  const bucket = String(env.DO_SPACES_BUCKET || '').trim();
+  const cleanPrefix = (env.DO_SPACES_PREFIX || '').replace(/^\/+|\/+$/g, '');
+  const objectPrefix = cleanPrefix
+    ? `${cleanPrefix}/${normalizedPrefixSlug}/`
+    : `${normalizedPrefixSlug}/`;
+
+  const listUrl = new URL(`${endpoint.origin}/${bucket}`);
+  listUrl.searchParams.set('list-type', '2');
+  listUrl.searchParams.set('prefix', objectPrefix);
+  listUrl.searchParams.set('max-keys', '1000');
+
+  const awsClient = new AwsClient({
+    accessKeyId: env.DO_SPACES_KEY,
+    secretAccessKey: env.DO_SPACES_SECRET,
+    region: env.DO_SPACES_REGION,
+    service: 's3',
+  });
+
+  const res = await awsClient.fetch(listUrl.toString(), {
+    method: 'GET',
+    headers: {
+      host: endpoint.host,
+    },
+  });
+
+  if (!res.ok) {
+    return [];
+  }
+
+  const body = await res.text();
+  const keys = [];
+  const keyRegex = /<Key>([^<]+)<\/Key>/g;
+  let match = keyRegex.exec(body);
+
+  while (match) {
+    const rawKey = decodeXmlEntities(match[1]);
+    keys.push(rawKey);
+    match = keyRegex.exec(body);
+  }
+
+  const objectPrefixWithSlash = objectPrefix.endsWith('/') ? objectPrefix : `${objectPrefix}/`;
+  const mp4Slugs = keys
+    .filter((key) => /\.mp4$/i.test(key))
+    .map((key) => {
+      if (key.startsWith(objectPrefixWithSlash)) {
+        return key.slice(cleanPrefix ? `${cleanPrefix}/`.length : 0);
+      }
+
+      if (cleanPrefix && key.startsWith(`${cleanPrefix}/`)) {
+        return key.slice(`${cleanPrefix}/`.length);
+      }
+
+      return key;
+    })
+    .map((relativeKey) => relativeKey.replace(/\.mp4$/i, ''))
+    .map((relativeKey) => normalizeVideoSlug(relativeKey))
+    .filter(Boolean)
+    .sort((left, right) => {
+      const leftDepth = left.split('/').length;
+      const rightDepth = right.split('/').length;
+
+      if (leftDepth !== rightDepth) {
+        return leftDepth - rightDepth;
+      }
+
+      return left.localeCompare(right);
+    });
+
+  return Array.from(new Set(mp4Slugs));
+};
+
 const checkObjectAccess = async (env, objectKey) => {
   const res = await fetchFromSpaces({
     env,
@@ -1101,31 +1423,51 @@ const checkObjectAccess = async (env, objectKey) => {
 const handleRequestEmailLink = async (request, env) => {
   const body = await parseJson(request);
   const email = (body?.email || '').trim().toLowerCase();
-  const video = normalizeVideoSlug(body?.video || '');
-  const videoKey = normalizeVideoKey(video, env.DO_SPACES_PREFIX);
+  const requestedVideo = normalizeVideoSlug(body?.video || '');
 
-  if (!isValidEmail(email) || !videoKey) {
+  if (!isValidEmail(email) || !requestedVideo) {
     return json({ error: 'メールアドレスまたは動画識別子が無効です。' }, { status: 400 });
   }
 
-  const accessResult = await hasStripeAccess(env, email, video, videoKey);
+  const videoCandidates = buildVideoCandidates(requestedVideo, env);
+  const requestedPrefixVideos = await listMp4SlugsUnderPrefix(env, requestedVideo);
+  const requestedHasChildVideos = requestedPrefixVideos.length > 0;
+  const queuedVideoCandidates = [...videoCandidates];
+  const seenVideoCandidates = new Set(queuedVideoCandidates);
+  let matchedVideo = '';
+  let matchedVideoKey = '';
+  let oneOffExpired = false;
+  let lastMissingObject = null;
 
-  if (!accessResult.hasAccess) {
-    if (accessResult.oneOffExpired) {
-      return json(
-        {
-          error: 'この単発購入の視聴期間（90日）が終了しました。再度ご購入いただくと視聴を再開できます。',
-        },
-        { status: 403 }
-      );
+  for (let index = 0; index < queuedVideoCandidates.length; index += 1) {
+    const candidateVideo = queuedVideoCandidates[index];
+    const candidateVideoKey = normalizeVideoKey(candidateVideo, env.DO_SPACES_PREFIX);
+
+    if (!candidateVideoKey) {
+      continue;
     }
 
-    return json({ error: 'このメールアドレスは、このレッスンを視聴可能な有効サブスクリプションに紐づいていません。' }, { status: 403 });
-  }
+    const accessResult = await hasStripeAccess(env, email, candidateVideo, candidateVideoKey);
+    oneOffExpired = oneOffExpired || Boolean(accessResult.oneOffExpired);
 
-  const objectAccess = await checkObjectAccess(env, videoKey);
-  if (!objectAccess.exists) {
-    if (objectAccess.status === 401 || objectAccess.status === 403 || objectAccess.apiStatus === 401 || objectAccess.apiStatus === 403) {
+    if (!accessResult.hasAccess) {
+      continue;
+    }
+
+    const objectAccess = await checkObjectAccess(env, candidateVideoKey);
+
+    if (objectAccess.exists) {
+      matchedVideo = candidateVideo;
+      matchedVideoKey = candidateVideoKey;
+      break;
+    }
+
+    if (
+      objectAccess.status === 401 ||
+      objectAccess.status === 403 ||
+      objectAccess.apiStatus === 401 ||
+      objectAccess.apiStatus === 403
+    ) {
       const debug = [
         `source=${objectAccess.source}`,
         `status=${objectAccess.status}`,
@@ -1145,14 +1487,43 @@ const handleRequestEmailLink = async (request, env) => {
             apiGetStatus: objectAccess.apiGetStatus,
             cdnHeadStatus: objectAccess.cdnHeadStatus,
             headStatus: objectAccess.headStatus,
-            objectKey: videoKey,
+            objectKey: candidateVideoKey,
           },
         },
         { status: 502 }
       );
     }
 
-    return json({ error: '指定されたレッスンが存在しません。' }, { status: 404 });
+    const discoveredCourseVideos = await listMp4SlugsUnderPrefix(env, candidateVideo);
+    for (const discoveredVideo of discoveredCourseVideos) {
+      if (!seenVideoCandidates.has(discoveredVideo)) {
+        seenVideoCandidates.add(discoveredVideo);
+        queuedVideoCandidates.push(discoveredVideo);
+      }
+    }
+
+    lastMissingObject = {
+      candidateVideo,
+      candidateVideoKey,
+      objectAccess,
+    };
+  }
+
+  if (!matchedVideo || !matchedVideoKey) {
+    if (oneOffExpired) {
+      return json(
+        {
+          error: 'この単発購入の視聴期間（90日）が終了しました。再度ご購入いただくと視聴を再開できます。',
+        },
+        { status: 403 }
+      );
+    }
+
+    if (lastMissingObject) {
+      return json({ error: '指定されたレッスンが存在しません。' }, { status: 404 });
+    }
+
+    return json({ error: 'このメールアドレスは、このレッスンを視聴可能な有効サブスクリプションに紐づいていません。' }, { status: 403 });
   }
 
   const rawToken = crypto.randomUUID().replace(/-/g, '');
@@ -1160,14 +1531,23 @@ const handleRequestEmailLink = async (request, env) => {
   const createdAt = nowUnix();
   const expiresAt = createdAt + 15 * 60;
 
+  const shouldIssuePrefixScope =
+    requestedHasChildVideos && matchedVideo.startsWith(`${requestedVideo}/`);
+
+  const sessionScope = shouldIssuePrefixScope
+    ? encodeSessionVideoScope({ kind: 'prefix', slug: requestedVideo })
+    : encodeSessionVideoScope({ kind: 'video', slug: matchedVideo });
+
+  const verifyTargetVideo = shouldIssuePrefixScope ? requestedVideo : matchedVideo;
+
   await env.DB.prepare(
     `INSERT INTO verification_tokens (token_hash, email, video_slug, created_at, expires_at)
      VALUES (?, ?, ?, ?, ?)`
   )
-    .bind(tokenHash, email, video, createdAt, expiresAt)
+    .bind(tokenHash, email, sessionScope, createdAt, expiresAt)
     .run();
 
-  const verifyUrl = `${env.PUBLIC_APP_ARCHIVE_URL}/${encodeUrlPath(video)}?token=${encodeURIComponent(rawToken)}`;
+  const verifyUrl = `${env.PUBLIC_APP_ARCHIVE_URL}/${encodeUrlPath(verifyTargetVideo)}?token=${encodeURIComponent(rawToken)}`;
   await sendEmail(env, email, verifyUrl);
 
   return json({ ok: true, message: '認証メールを送信しました。' }, { status: 202 });
@@ -1193,7 +1573,15 @@ const handleVerifyEmail = async (request, env) => {
     .bind(tokenHash)
     .first();
 
-  if (!row || normalizeVideoSlug(row.video_slug) !== video || row.used_at || row.expires_at < current) {
+  const tokenScope = parseSessionVideoScope(row?.video_slug || '');
+
+  if (
+    !row ||
+    !tokenScope ||
+    tokenScope.slug !== video ||
+    row.used_at ||
+    row.expires_at < current
+  ) {
     return json({ error: '認証トークンが無効か、有効期限が切れています。' }, { status: 401 });
   }
 
@@ -1209,20 +1597,138 @@ const handleVerifyEmail = async (request, env) => {
     `INSERT INTO access_sessions (session_id, email, video_slug, created_at, expires_at)
      VALUES (?, ?, ?, ?, ?)`
   )
-    .bind(sessionId, row.email, video, current, sessionExp)
+    .bind(sessionId, row.email, tokenScope.encoded, current, sessionExp)
     .run();
 
   const sessionToken = await signSession(
     {
       sid: sessionId,
       email: row.email,
-      video,
+      video: tokenScope.encoded,
       exp: sessionExp,
     },
     env.SESSION_SIGNING_SECRET
   );
 
   return json({ ok: true, sessionToken }, { status: 200 });
+};
+
+const resolveSessionContext = async ({ env, sessionToken, requestedVideo, markPlaybackStart = false }) => {
+  const freshSession = await verifySession(sessionToken, env.SESSION_SIGNING_SECRET);
+  const session = freshSession || await verifySession(sessionToken, env.SESSION_SIGNING_SECRET, { ignoreExpiration: true });
+
+  if (!session) {
+    return { error: json({ error: 'セッションが無効です。' }, { status: 401 }) };
+  }
+
+  const tokenScope = parseSessionVideoScope(session.video);
+
+  if (!tokenScope) {
+    return { error: json({ error: 'セッションが無効です。' }, { status: 401 }) };
+  }
+
+  const sessionRow = await env.DB.prepare(
+    `SELECT session_id, video_slug, expires_at, started_at
+     FROM access_sessions
+     WHERE session_id = ?`
+  )
+    .bind(session.sid)
+    .first();
+
+  const dbScope = parseSessionVideoScope(sessionRow?.video_slug || '');
+
+  if (!sessionRow || !dbScope || dbScope.encoded !== tokenScope.encoded) {
+    return { error: json({ error: 'セッションが無効です。' }, { status: 401 }) };
+  }
+
+  const current = nowUnix();
+  const tokenAndDbSessionActive = Boolean(freshSession) && Number(sessionRow.expires_at) >= current;
+
+  if (tokenAndDbSessionActive) {
+    if (markPlaybackStart && !sessionRow.started_at) {
+      await env.DB.prepare('UPDATE access_sessions SET started_at = ? WHERE session_id = ?')
+        .bind(current, session.sid)
+        .run();
+    }
+  } else {
+    const startedAt = Number(sessionRow.started_at || 0);
+    const continuationSeconds = Number(env.PLAYBACK_CONTINUATION_SECONDS || 21600);
+
+    if (!startedAt || current > startedAt + continuationSeconds) {
+      return { error: json({ error: 'セッションの有効期限が切れました。' }, { status: 401 }) };
+    }
+  }
+
+  if (requestedVideo && !canScopeAccessVideo(dbScope, requestedVideo)) {
+    return { error: json({ error: 'セッションが無効です。' }, { status: 401 }) };
+  }
+
+  return {
+    context: {
+      session,
+      scope: dbScope,
+    },
+  };
+};
+
+const handlePlaylist = async (request, env) => {
+  const url = new URL(request.url);
+  const video = normalizeVideoSlug(url.searchParams.get('video') || '');
+  const sessionToken = (url.searchParams.get('session') || '').trim();
+
+  if (!video || !sessionToken) {
+    return json({ error: 'セッションまたは動画情報が不足しています。' }, { status: 400 });
+  }
+
+  const resolved = await resolveSessionContext({
+    env,
+    sessionToken,
+    requestedVideo: video,
+    markPlaybackStart: false,
+  });
+
+  if (resolved.error) {
+    return resolved.error;
+  }
+
+  const { scope } = resolved.context;
+
+  let videoSlugs = [];
+
+  if (scope.kind === 'prefix') {
+    const discovered = await listMp4SlugsUnderPrefix(env, scope.slug);
+    videoSlugs = discovered.filter((entry) => canScopeAccessVideo(scope, entry));
+
+    if (!videoSlugs.length) {
+      return json({ error: '指定されたコース動画が見つかりません。' }, { status: 404 });
+    }
+  } else {
+    videoSlugs = [scope.slug];
+  }
+
+  const videos = videoSlugs.map((slug, index) => {
+    const name = fileNameOf(slug);
+    const label = stripMp4(name || slug)
+      .replace(/[_-]+/g, ' ')
+      .trim();
+
+    return {
+      slug,
+      label: label || slug,
+      index: index + 1,
+    };
+  });
+
+  return json(
+    {
+      ok: true,
+      scope: scope.kind,
+      requestedVideo: video,
+      defaultVideo: videos[0]?.slug || '',
+      videos,
+    },
+    { status: 200 }
+  );
 };
 
 const handleStream = async (request, env) => {
@@ -1235,41 +1741,19 @@ const handleStream = async (request, env) => {
     return json({ error: 'セッションまたは動画情報が不足しています。' }, { status: 400 });
   }
 
-  const freshSession = await verifySession(sessionToken, env.SESSION_SIGNING_SECRET);
-  const session = freshSession || await verifySession(sessionToken, env.SESSION_SIGNING_SECRET, { ignoreExpiration: true });
+  const resolved = await resolveSessionContext({
+    env,
+    sessionToken,
+    requestedVideo: video,
+    markPlaybackStart: true,
+  });
 
-  if (!session || normalizeVideoSlug(session.video) !== video) {
-    return json({ error: 'セッションが無効です。' }, { status: 401 });
+  if (resolved.error) {
+    return resolved.error;
   }
 
-  const sessionRow = await env.DB.prepare(
-    `SELECT session_id, video_slug, expires_at, started_at
-     FROM access_sessions
-     WHERE session_id = ?`
-  )
-    .bind(session.sid)
-    .first();
-
-  if (!sessionRow || normalizeVideoSlug(sessionRow.video_slug) !== video) {
-    return json({ error: 'セッションが無効です。' }, { status: 401 });
-  }
-
-  const current = nowUnix();
-  const tokenAndDbSessionActive = Boolean(freshSession) && Number(sessionRow.expires_at) >= current;
-
-  if (tokenAndDbSessionActive) {
-    if (!sessionRow.started_at) {
-      await env.DB.prepare('UPDATE access_sessions SET started_at = ? WHERE session_id = ?')
-        .bind(current, session.sid)
-        .run();
-    }
-  } else {
-    const startedAt = Number(sessionRow.started_at || 0);
-    const continuationSeconds = Number(env.PLAYBACK_CONTINUATION_SECONDS || 21600);
-
-    if (!startedAt || current > startedAt + continuationSeconds) {
-      return json({ error: 'セッションの有効期限が切れました。' }, { status: 401 });
-    }
+  if (resolved.context.scope.kind === 'prefix' && video === resolved.context.scope.slug) {
+    return json({ error: 'プレイリストから動画を選択してください。' }, { status: 400 });
   }
 
   const range = request.headers.get('Range') || undefined;
@@ -1340,6 +1824,8 @@ export default {
         response = await handleStripeWebhook(request, env);
       } else if (request.method === 'POST' && url.pathname === '/v1/admin/backfill-one-off-entitlements') {
         response = await handleAdminBackfillOneOffEntitlements(request, env);
+      } else if (request.method === 'GET' && url.pathname === '/v1/access/playlist') {
+        response = await handlePlaylist(request, env);
       } else if (request.method === 'GET' && url.pathname === '/v1/access/stream') {
         response = await handleStream(request, env);
       } else {

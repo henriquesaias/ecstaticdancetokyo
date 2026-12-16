@@ -11,6 +11,7 @@ This repository now includes a secure archive flow for online lessons with these
 - One-off Checkout purchases are persisted from Stripe webhooks into D1 entitlements, then granted for a limited window starting from first granted access (default 90 days).
 - Worker sends a one-time verification link by email.
 - Only after clicking that link does the app receive a short-lived session token.
+- If `video` points to a folder/prefix, Worker resolves matching `.mp4` files and frontend shows a playlist.
 - Video is streamed through the Worker (not directly exposed), and every stream request validates the session.
 
 ### Frontend changes
@@ -44,6 +45,13 @@ Quick start:
 7. Configure Stripe webhook endpoint: `https://<your-worker-domain>/v1/stripe/webhook`
 8. Subscribe webhook events: `checkout.session.completed` and `checkout.session.async_payment_succeeded`
 
+Worker access endpoints used by frontend:
+
+- `POST /v1/access/request-email-link`
+- `POST /v1/access/verify-email`
+- `GET /v1/access/playlist`
+- `GET /v1/access/stream`
+
 Required Worker secrets:
 
 - `STRIPE_SECRET_KEY`
@@ -68,12 +76,13 @@ Stripe Dashboard metadata rules (set on each Product):
 
 - `access_all=true` grants access to all videos.
 - `access_videos=video-a.mp4,course1/lesson-2.mp4` grants exact video access.
-- `access_prefixes=course1/,membership/may/` grants access by video key prefix.
+- `access_prefixes=course1/,membership/may/,EcstaticDancePhases` grants access by video key prefix.
 
 Notes:
 
 - `DO_SPACES_KEY` should be your DigitalOcean Spaces access key ID (not the secret).
 - Video values should match the same `video` query value used in `/#/lessons?video=...`.
+- When `video` is a folder name (for package purchases), the verification link can stay on that folder and the app loads playlist items automatically.
 - After updating Worker schema, run `wrangler d1 execute emi-lesson-access --file=./schema.sql --remote` to create new entitlement tables in production.
 - One-time backfill endpoint: `POST /v1/admin/backfill-one-off-entitlements` with `Authorization: Bearer <BACKFILL_ADMIN_TOKEN>`.
 

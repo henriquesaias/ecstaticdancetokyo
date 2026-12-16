@@ -14,6 +14,7 @@ import {
 } from '@chakra-ui/react';
 import {
   buildStreamUrl,
+  fetchPlaylist,
   requestEmailVerification,
   verifyEmailToken,
 } from '../utils/lessonAccess';
@@ -57,14 +58,20 @@ const LessonArchive = () => {
   const [statusMessage, setStatusMessage] = useState('');
   const [statusError, setStatusError] = useState('');
   const [sessionToken, setSessionToken] = useState('');
+  const [isLoadingPlaylist, setIsLoadingPlaylist] = useState(false);
+  const [playlistItems, setPlaylistItems] = useState([]);
+  const [selectedVideo, setSelectedVideo] = useState('');
 
   const streamUrl = useMemo(() => {
-    if (!video || !sessionToken) {
+    if (!selectedVideo || !sessionToken) {
       return '';
     }
 
-    return buildStreamUrl({ sessionToken, video });
-  }, [sessionToken, video]);
+    return buildStreamUrl({
+      sessionToken,
+      video: selectedVideo,
+    });
+  }, [selectedVideo, sessionToken]);
 
   useEffect(() => {
     let ignore = false;
@@ -82,7 +89,8 @@ const LessonArchive = () => {
         const data = await verifyEmailToken({ token: emailToken, video });
         if (!ignore) {
           setSessionToken(data.sessionToken);
-          setStatusMessage('メールが確認されました。このレッスンのロックが解除されました。');
+          setPlaylistItems([]);
+          setSelectedVideo('');
         }
       } catch (err) {
         if (!ignore) {
@@ -102,6 +110,60 @@ const LessonArchive = () => {
       ignore = true;
     };
   }, [emailToken, video]);
+
+  useEffect(() => {
+    let ignore = false;
+
+    const loadPlaylist = async () => {
+      if (!sessionToken || !video) {
+        return;
+      }
+
+      setIsLoadingPlaylist(true);
+      setStatusError('');
+
+      try {
+        const data = await fetchPlaylist({
+          sessionToken,
+          video,
+        });
+
+        const videos = Array.isArray(data?.videos) ? data.videos : [];
+
+        if (!videos.length) {
+          throw new Error('再生できる動画が見つかりませんでした。');
+        }
+
+        const defaultVideo = normalizeVideoSlug(data?.defaultVideo || videos[0]?.slug || '');
+
+        if (!ignore) {
+          setPlaylistItems(videos);
+          setSelectedVideo(defaultVideo);
+
+          if (videos.length > 1) {
+            setStatusMessage('メールが確認されました。コースの動画を選択して再生できます。');
+          } else {
+            setStatusMessage('メールが確認されました。このレッスンのロックが解除されました。');
+          }
+        }
+      } catch (err) {
+        if (!ignore) {
+          setStatusError(err.message || '動画一覧の取得に失敗しました。');
+          setStatusMessage('');
+        }
+      } finally {
+        if (!ignore) {
+          setIsLoadingPlaylist(false);
+        }
+      }
+    };
+
+    loadPlaylist();
+
+    return () => {
+      ignore = true;
+    };
+  }, [sessionToken, video]);
 
   const onRequestLink = async (event) => {
     event.preventDefault();
@@ -186,13 +248,13 @@ const LessonArchive = () => {
         </Box>
       )}
 
-      {(isVerifying || statusMessage) && (
+      {(isVerifying || isLoadingPlaylist || statusMessage) && (
         <Alert.Root status="info" mb={6}>
           <Alert.Indicator />
           <Alert.Content>
             <Alert.Title>アクセス状況の更新</Alert.Title>
             <Alert.Description display="flex" alignItems="center" gap={2}>
-              {isVerifying && <Spinner size="sm" />}
+              {(isVerifying || isLoadingPlaylist) && <Spinner size="sm" />}
               {statusMessage || '処理中...'}
             </Alert.Description>
           </Alert.Content>
@@ -212,7 +274,34 @@ const LessonArchive = () => {
       {sessionToken && streamUrl && (
         <Box>
           <Text mb={3} fontWeight="bold">レッスンの準備ができました。</Text>
+
+          {playlistItems.length > 1 && (
+            <Box mb={4}>
+              <Text mb={2} fontWeight="semibold">動画プレイリスト</Text>
+              <VStack align="stretch" gap={2}>
+                {playlistItems.map((item) => {
+                  const itemSlug = normalizeVideoSlug(item?.slug || '');
+                  const isSelected = itemSlug === selectedVideo;
+
+                  return (
+                    <Button
+                      key={itemSlug || String(item?.index || '')}
+                      onClick={() => setSelectedVideo(itemSlug)}
+                      justifyContent="flex-start"
+                      variant={isSelected ? 'solid' : 'outline'}
+                      colorPalette={isSelected ? 'orange' : 'gray'}
+                    >
+                      {item?.index ? `${item.index}. ` : ''}
+                      {item?.label || itemSlug}
+                    </Button>
+                  );
+                })}
+              </VStack>
+            </Box>
+          )}
+
           <video
+            key={selectedVideo}
             controls
             controlsList="nodownload noremoteplayback"
             disablePictureInPicture
