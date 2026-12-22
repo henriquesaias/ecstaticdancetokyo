@@ -33,6 +33,37 @@ const normalizeVideoSlug = (value) => {
   return normalized.replace(/\.mp4$/i, '');
 };
 
+const ADMIN_AS_EMAIL_STORAGE_KEY = 'lesson_access_admin_as_email';
+const ADMIN_OVERRIDE_KEY_STORAGE_KEY = 'lesson_access_admin_override_key';
+
+const readSessionStorageValue = (key) => {
+  if (typeof window === 'undefined') {
+    return '';
+  }
+
+  try {
+    return (window.sessionStorage.getItem(key) || '').trim();
+  } catch (_) {
+    return '';
+  }
+};
+
+const writeSessionStorageValue = (key, value) => {
+  if (typeof window === 'undefined') {
+    return;
+  }
+
+  try {
+    if (value) {
+      window.sessionStorage.setItem(key, value);
+    } else {
+      window.sessionStorage.removeItem(key);
+    }
+  } catch (_) {
+    // Ignore storage errors for private browsing / restricted environments.
+  }
+};
+
 const LessonArchive = () => {
   const params = useParams();
   const [searchParams] = useSearchParams();
@@ -51,6 +82,8 @@ const LessonArchive = () => {
   })();
   const video = normalizeVideoSlug(videoFromPath || searchParams.get('video') || '');
   const emailToken = (searchParams.get('token') || '').trim();
+  const asEmailFromQuery = (searchParams.get('as_email') || searchParams.get('as') || '').trim().toLowerCase();
+  const adminKeyFromQuery = (searchParams.get('admin_key') || '').trim();
 
   const [email, setEmail] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -61,6 +94,32 @@ const LessonArchive = () => {
   const [isLoadingPlaylist, setIsLoadingPlaylist] = useState(false);
   const [playlistItems, setPlaylistItems] = useState([]);
   const [selectedVideo, setSelectedVideo] = useState('');
+  const [adminAsEmail, setAdminAsEmail] = useState('');
+  const [adminOverrideKey, setAdminOverrideKey] = useState('');
+
+  useEffect(() => {
+    const storedAsEmail = readSessionStorageValue(ADMIN_AS_EMAIL_STORAGE_KEY).toLowerCase();
+    const storedAdminOverrideKey = readSessionStorageValue(ADMIN_OVERRIDE_KEY_STORAGE_KEY);
+
+    const resolvedAsEmail = asEmailFromQuery || storedAsEmail;
+    const resolvedAdminKey = adminKeyFromQuery || storedAdminOverrideKey;
+
+    if (asEmailFromQuery || storedAsEmail) {
+      setAdminAsEmail(resolvedAsEmail);
+    }
+
+    if (adminKeyFromQuery || storedAdminOverrideKey) {
+      setAdminOverrideKey(resolvedAdminKey);
+    }
+
+    if (asEmailFromQuery) {
+      writeSessionStorageValue(ADMIN_AS_EMAIL_STORAGE_KEY, asEmailFromQuery);
+    }
+
+    if (adminKeyFromQuery) {
+      writeSessionStorageValue(ADMIN_OVERRIDE_KEY_STORAGE_KEY, adminKeyFromQuery);
+    }
+  }, [asEmailFromQuery, adminKeyFromQuery]);
 
   const streamUrl = useMemo(() => {
     if (!selectedVideo || !sessionToken) {
@@ -187,10 +246,20 @@ const LessonArchive = () => {
     setStatusMessage('アクセスを確認し、認証リンクを送信しています...');
 
     try {
-      await requestEmailVerification({
+      const requestPayload = {
         email: normalizedEmail,
         video,
-      });
+      };
+
+      if (adminAsEmail && adminAsEmail !== normalizedEmail) {
+        requestPayload.asEmail = adminAsEmail;
+      }
+
+      if (adminOverrideKey) {
+        requestPayload.adminOverrideKey = adminOverrideKey;
+      }
+
+      await requestEmailVerification(requestPayload);
 
       setStatusMessage('受信トレイを確認し、リンクをクリックしてこのレッスンを解除してください。見当たらない場合は、迷惑メールやプロモーションフォルダも確認してください。');
     } catch (err) {

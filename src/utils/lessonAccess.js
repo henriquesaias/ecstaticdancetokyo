@@ -51,8 +51,18 @@ const verifyEmailToken = async ({ token, video }) => {
   return postJson('/v1/access/verify-email', { token, video });
 };
 
-const requestEmailVerification = async ({ email, video }) => {
-  return postJson('/v1/access/request-email-link', { email, video });
+const requestEmailVerification = async ({ email, video, asEmail, adminOverrideKey }) => {
+  const payload = { email, video };
+
+  if (asEmail) {
+    payload.asEmail = asEmail;
+  }
+
+  if (adminOverrideKey) {
+    payload.adminOverrideKey = adminOverrideKey;
+  }
+
+  return postJson('/v1/access/request-email-link', payload);
 };
 
 const buildStreamUrl = ({ sessionToken, video }) => {

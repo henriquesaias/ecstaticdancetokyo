@@ -40,6 +40,12 @@ const isValidEmail = (email) => EMAIL_REGEX.test(email || '');
 
 const normalizeComparableEmail = (value) => String(value || '').trim().toLowerCase();
 
+const splitNormalizedEmails = (value) => {
+  return splitCsv(value)
+    .map((entry) => normalizeComparableEmail(entry))
+    .filter(Boolean);
+};
+
 const normalizeVideoSlug = (video) => {
   const value = (video || '').trim();
 
@@ -1422,11 +1428,36 @@ const checkObjectAccess = async (env, objectKey) => {
 
 const handleRequestEmailLink = async (request, env) => {
   const body = await parseJson(request);
-  const email = (body?.email || '').trim().toLowerCase();
+  const requesterEmail = normalizeComparableEmail(body?.email || '');
+  const requestedAsEmail = normalizeComparableEmail(body?.asEmail || body?.accessAsEmail || '');
+  const adminOverrideKey = String(body?.adminOverrideKey || '').trim();
   const requestedVideo = normalizeVideoSlug(body?.video || '');
 
-  if (!isValidEmail(email) || !requestedVideo) {
+  if (!isValidEmail(requesterEmail) || !requestedVideo) {
     return json({ error: 'メールアドレスまたは動画識別子が無効です。' }, { status: 400 });
+  }
+
+  if (requestedAsEmail && !isValidEmail(requestedAsEmail)) {
+    return json({ error: '確認対象メールアドレスが無効です。' }, { status: 400 });
+  }
+
+  let entitlementEmail = requesterEmail;
+  const isAdminOverride = requestedAsEmail && requestedAsEmail !== requesterEmail;
+
+  if (isAdminOverride) {
+    const expectedAdminKey = String(env.ADMIN_OVERRIDE_KEY || '').trim();
+    const adminEmails = new Set(splitNormalizedEmails(env.ADMIN_OVERRIDE_EMAILS || ''));
+    const isAllowedAdminEmail = adminEmails.has(requesterEmail);
+    const hasValidAdminKey =
+      Boolean(expectedAdminKey) &&
+      Boolean(adminOverrideKey) &&
+      timingSafeEqual(adminOverrideKey, expectedAdminKey);
+
+    if (!isAllowedAdminEmail || !hasValidAdminKey) {
+      return json({ error: '管理者確認モードの認証に失敗しました。' }, { status: 403 });
+    }
+
+    entitlementEmail = requestedAsEmail;
   }
 
   const videoCandidates = buildVideoCandidates(requestedVideo, env);
@@ -1447,7 +1478,7 @@ const handleRequestEmailLink = async (request, env) => {
       continue;
     }
 
-    const accessResult = await hasStripeAccess(env, email, candidateVideo, candidateVideoKey);
+    const accessResult = await hasStripeAccess(env, entitlementEmail, candidateVideo, candidateVideoKey);
     oneOffExpired = oneOffExpired || Boolean(accessResult.oneOffExpired);
 
     if (!accessResult.hasAccess) {
@@ -1544,11 +1575,11 @@ const handleRequestEmailLink = async (request, env) => {
     `INSERT INTO verification_tokens (token_hash, email, video_slug, created_at, expires_at)
      VALUES (?, ?, ?, ?, ?)`
   )
-    .bind(tokenHash, email, sessionScope, createdAt, expiresAt)
+    .bind(tokenHash, entitlementEmail, sessionScope, createdAt, expiresAt)
     .run();
 
   const verifyUrl = `${env.PUBLIC_APP_ARCHIVE_URL}/${encodeUrlPath(verifyTargetVideo)}?token=${encodeURIComponent(rawToken)}`;
-  await sendEmail(env, email, verifyUrl);
+  await sendEmail(env, requesterEmail, verifyUrl);
 
   return json({ ok: true, message: '認証メールを送信しました。' }, { status: 202 });
 };
